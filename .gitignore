@@ -1,0 +1,14 @@
+
+venv-stt/
+venv-tts/
+__pycache__/
+*.pyc
+temp_audio/
+.env
+*.mp3
+*.wav
+.cache/
+models/
+*.pth
+*.safetensors
+requirements-before-downgrade.txt
