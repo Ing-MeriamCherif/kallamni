@@ -83,6 +83,11 @@ The tests replace the models with fakes, so they need no GPU.
 
 - The Darija speech recognition model was trained on Moroccan Darija, so Tunisian words can be
   misheard.
+- French words inside a Darija sentence are sometimes dropped by the recogniser.
+- Gemma 3 4B writes short, sometimes clumsy Tunisian. A larger model set in `OLLAMA_MODEL` should
+  do better if your GPU has room.
+- With every model loaded, the server uses about 6 GB of RAM. On a 6 GB GPU, a Darija reply
+  takes about 12 to 14 seconds.
 - Conversations are kept in memory and are lost when the server restarts.
 - There is no login. Do not expose the server to the internet as it is.
 - The Darija voice is based on XTTS v2, whose license does not allow commercial use. Its own

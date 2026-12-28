@@ -108,6 +108,12 @@ def voice(audio: UploadFile = File(...), session_id: str | None = Form(None)):
             heard = run_stt(f.name)
         except ValueError as exc:  # includes NoSpeechError
             raise HTTPException(422, str(exc)) from exc
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower():
+                raise
+            print(f"[API] {exc}")
+            raise HTTPException(503, "The GPU is out of memory. Close other programs that use it, "
+                                     "then try again.") from exc
         timings["stt"] = round(time.perf_counter() - start, 2)
         return _answer(heard["text"], heard["language"], session_id, True, timings)
 

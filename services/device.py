@@ -1,4 +1,5 @@
 """GPU handling, including sharing a small GPU between several models."""
+import ctypes
 import gc
 import os
 from contextlib import contextmanager
@@ -30,11 +31,20 @@ def low_vram() -> bool:
 @contextmanager
 def on_device(model, device: str):
     """Put a model on its device, and move it back to RAM afterwards if VRAM is low."""
-    model.to(device)
     try:
+        model.to(device)  # inside the try, so a full GPU is cleaned up too
         yield model
     finally:
         if device != "cpu" and low_vram():
             model.to("cpu")
-            gc.collect()
             torch.cuda.empty_cache()
+            release_ram()
+
+
+def release_ram():
+    """Return freed memory to Linux, which otherwise keeps gigabytes reserved."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):  # not glibc
+        pass

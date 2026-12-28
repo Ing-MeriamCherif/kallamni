@@ -71,6 +71,14 @@ def test_ollama_down_is_a_clear_503(client, monkeypatch):
     assert response.status_code == 503 and "Ollama" in response.json()["detail"]
 
 
+def test_full_gpu_is_a_clear_503(client, monkeypatch):
+    def full(*_):
+        raise RuntimeError("CUDA failed with error out of memory")
+    monkeypatch.setattr(voice, "run_stt", full)
+    response = client.post("/api/voice", files={"audio": ("a.webm", b"123")})
+    assert response.status_code == 503 and "GPU" in response.json()["detail"]
+
+
 def test_bad_input(client, monkeypatch):
     assert client.post("/api/voice", files={"audio": ("a.webm", b"")}).status_code == 400
     assert client.post("/api/chat", json={"text": "   "}).status_code == 422
