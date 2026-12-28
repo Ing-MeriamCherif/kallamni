@@ -11,6 +11,7 @@ requests>=2.32.3
 
 # Speech to text
 faster-whisper>=1.1,<2
+av>=14,<16  # newer versions break faster-whisper 1.2 audio decoding
 transformers>=4.57,<5
 peft>=0.17,<1
 accelerate>=1.0,<2

@@ -1,6 +1,7 @@
 """Speech to text: Whisper base for French/English, a Darija LoRA for the rest."""
 import os
 
+import av
 import torch
 from dotenv import load_dotenv
 from faster_whisper import WhisperModel, decode_audio
@@ -91,7 +92,7 @@ def stt(file_path: str) -> dict:
         raise FileNotFoundError(f"Audio file not found: {file_path}")
     try:
         audio = decode_audio(file_path, sampling_rate=SAMPLE_RATE)
-    except Exception as exc:
+    except (av.error.FFmpegError, IndexError) as exc:  # IndexError: no audio track
         raise NoSpeechError("This file could not be read as audio.") from exc
 
     fast = _load_fast()
