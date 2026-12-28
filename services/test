@@ -1,4 +1,0 @@
-from stt import stt
-result = stt(
-    "temp_audio/7.mp3")  # drop any short audio clip here
-print(result)

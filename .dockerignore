@@ -1,0 +1,7 @@
+.git
+.venv
+temp_audio
+models
+tests
+.env
+**/__pycache__

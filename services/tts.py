@@ -1,218 +1,208 @@
+"""Text to speech: XTTS for Darija, Piper for French and English. Both run locally."""
 import asyncio
 import os
+import re
 import uuid
+import wave
 from pathlib import Path
 
-import torch
+import numpy as np
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # ── Config ───────────────────────────────────────────────────────────────────
-TEMP_DIR      = os.getenv("TEMP_AUDIO_DIR", "temp_audio")
-MODELS_DIR    = os.getenv("TTS_MODELS_DIR", "models/darija_tts")
+TEMP_DIR    = os.getenv("TEMP_AUDIO_DIR", "temp_audio")
+MODELS_DIR  = os.getenv("TTS_MODELS_DIR", "models/darija_tts")
+# Off by default: the cloud voices send the reply text to Microsoft or Google.
+ALLOW_CLOUD = os.getenv("TTS_ALLOW_CLOUD", "false").lower() in ("1", "true", "yes")
 
-# XTTS Darija model files
-CONFIG_URL       = "https://huggingface.co/medmac01/darija_xtt_2.0/resolve/main/config.json"
-VOCAB_URL        = "https://huggingface.co/medmac01/darija_xtt_2.0/resolve/main/vocab.json"
-MODEL_URL        = "https://huggingface.co/medmac01/darija_xtt_2.0/resolve/main/model_2.1.pth"
-SPEAKER_REF_URL  = "https://huggingface.co/medmac01/darija_xtt_2.0/resolve/main/speaker_ref.wav"
+XTTS_REPO   = "medmac01/darija_xtt_2.0"
+XTTS_RATE   = 24_000
+XTTS_MAX    = 150   # XTTS cuts off Arabic text longer than 166 characters
 
-# Edge-TTS voices (FR + EN only)
-EDGE_VOICE_MAP: dict[str, str] = {
-    "en": "en-US-JennyNeural",
-    "fr": "fr-FR-DeniseNeural",
+PIPER_REPO = "rhasspy/piper-voices"
+PIPER_VOICES = {
+    "fr": "fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx",
+    "en": "en/en_US/lessac/medium/en_US-lessac-medium.onnx",
 }
+EDGE_VOICES = {"en": "en-US-JennyNeural", "fr": "fr-FR-DeniseNeural"}
 
-# gTTS fallback (FR + EN only)
-GTTS_LANG_MAP: dict[str, str] = {
-    "en": "en",
-    "fr": "fr",
-}
-
-# Languages routed to Darija XTTS
 DARIJA_LANGS = {"ar", "ar-darija", "mixed"}
 
-# ── Lazy-loaded XTTS model ───────────────────────────────────────────────────
-_xtts_model        = None
-_speaker_ref_path  = None
+_xtts = None
+_piper = {}
 
 
-def _get_xtts_model():
-    """Download model files on first call, then cache in memory."""
-    global _xtts_model, _speaker_ref_path
+# ── Text preparation ─────────────────────────────────────────────────────────
 
-    if _xtts_model is not None:
-        return _xtts_model, _speaker_ref_path
+def clean_text(text: str) -> str:
+    """Remove markdown and emojis, which voices read out or stumble on."""
+    text = re.sub(r"[*_`#>|~]+", " ", text)
+    text = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]", "", text)
+    return re.sub(r"\s+", " ", text).strip()
 
+
+def split_text(text: str, limit: int = XTTS_MAX) -> list[tuple[str, str]]:
+    """Split a reply into short (text, "ar" or "fr") pieces, by script and sentence."""
+    pieces = []
+    runs = re.findall(r"[^\u0600-\u06FF]*[\u0600-\u06FF][^a-zA-ZÀ-ÿ]*|[^\u0600-\u06FF]+", text)
+    for run in runs:
+        # A run can start with Latin words before its first Arabic letter.
+        first_arabic = re.search(r"[\u0600-\u06FF]", run)
+        first_latin = re.search(r"[a-zA-ZÀ-ÿ]", run)
+        if first_arabic and first_latin and first_latin.start() < first_arabic.start():
+            parts = [(run[:first_arabic.start()], "fr"), (run[first_arabic.start():], "ar")]
+        else:
+            parts = [(run, "ar" if first_arabic else "fr")]
+        for part, lang in parts:
+            for sentence in re.split(r"(?<=[.!?؟،;:])\s+", part):
+                line = ""
+                for word in sentence.split():
+                    if line and len(line) + 1 + len(word) > limit:
+                        pieces.append((line, lang))
+                        line = ""
+                    line = f"{line} {word}".strip()
+                if re.search(r"\w", line):
+                    pieces.append((line, lang))
+    return pieces
+
+
+def _write_wav(path: str, samples: np.ndarray, rate: int) -> None:
+    pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2")
+    with wave.open(path, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(rate)
+        f.writeframes(pcm.tobytes())
+
+
+# ── Darija (XTTS) ────────────────────────────────────────────────────────────
+
+def _load_xtts():
+    """Download the model on first use, then keep it in memory."""
+    global _xtts
+    if _xtts is not None:
+        return _xtts
+
+    import torch
+    from huggingface_hub import hf_hub_download
     from TTS.tts.configs.xtts_config import XttsConfig
     from TTS.tts.models.xtts import Xtts
 
-    base = Path(MODELS_DIR)
-    base.mkdir(parents=True, exist_ok=True)
-
-    config_path      = base / "config.json"
-    vocab_path       = base / "vocab.json"
-    model_path       = base / "model.pth"
-    _speaker_ref_path = str(base / "speaker_ref.wav")
-
-    # Download missing files
-    files = [
-        (CONFIG_URL,      config_path),
-        (VOCAB_URL,       vocab_path),
-        (MODEL_URL,       model_path),
-        (SPEAKER_REF_URL, Path(_speaker_ref_path)),
-    ]
-    for url, path in files:
-        if not path.exists():
-            print(f"[TTS-Darija] Downloading {path.name} ...")
-            torch.hub.download_url_to_file(url, str(path))
-
-    print("[TTS-Darija] Loading XTTS model...")
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"[TTS-Darija] Device: {device}")
+    config_path, vocab_path, speaker = (
+        hf_hub_download(XTTS_REPO, name)
+        for name in ("config.json", "vocab.json", "speaker_ref.wav")
+    )
+    # The published 5.6 GB checkpoint includes training state. Keep only the weights.
+    slim = Path(MODELS_DIR) / "xtts_weights.pth"
+    if not slim.exists():
+        print("[TTS] Preparing the Darija voice (first run only)...")
+        full = torch.load(hf_hub_download(XTTS_REPO, "model_2.1.pth"),
+                          map_location="cpu", mmap=True, weights_only=False)
+        slim.parent.mkdir(parents=True, exist_ok=True)
+        partial = slim.with_suffix(".partial")
+        torch.save({"model": full["model"]}, partial)
+        del full
+        partial.rename(slim)
 
     config = XttsConfig()
-    config.load_json(str(config_path))
-
+    config.load_json(config_path)
     model = Xtts.init_from_config(config)
-    model.load_checkpoint(
-        config,
-        checkpoint_path=str(model_path),
-        vocab_path=str(vocab_path),
-        use_deepspeed=False,
-        eval=True,
-    )
-    model.to(device)
-
-    _xtts_model = model
-    print("[TTS-Darija] XTTS model ready.")
-    return _xtts_model, _speaker_ref_path
+    model.load_checkpoint(config, checkpoint_path=str(slim), vocab_path=vocab_path,
+                          use_deepspeed=False, eval=True)
+    _xtts = (model, speaker)
+    return _xtts
 
 
-# ── Darija TTS (XTTS local) ──────────────────────────────────────────────────
+def _tts_darija(text: str, out_path: str, speaker_wav: str | None = None) -> None:
+    import torch
+    from services.device import on_device, pick_device
 
-def _tts_darija(text: str, out_path: str, speaker_wav: str = None) -> None:
-    import numpy as np
-    import scipy.io.wavfile as wav_writer
-
-    model, default_speaker = _get_xtts_model()
-    speaker = speaker_wav or default_speaker
-
-    print(f"[TTS-Darija] Synthesising with XTTS | speaker_ref={Path(speaker).name}")
-    gpt_cond_latent, speaker_embedding = model.get_conditioning_latents(
-        audio_path=[speaker]
-    )
-    out = model.inference(
-        text,
-        "ar",                        # language code XTTS expects
-        gpt_cond_latent,
-        speaker_embedding,
-        temperature=0.65,
-    )
-
-    # XTTS returns raw WAV numpy array at 24kHz — save as .wav then rename
-    wav_path = out_path.replace(".mp3", ".wav")
-    wav_writer.write(wav_path, 24000, np.array(out["wav"]))
-
-    # Convert WAV → MP3 with ffmpeg (already on most systems)
-    ret = os.system(f'ffmpeg -y -i "{wav_path}" -q:a 2 "{out_path}" -loglevel quiet')
-    if ret != 0 or not os.path.exists(out_path):
-        # ffmpeg missing — just keep the .wav and rename
-        os.rename(wav_path, out_path.replace(".mp3", ".wav"))
-        out_path_actual = out_path.replace(".mp3", ".wav")
-        print(f"[TTS-Darija] ffmpeg not found — saved as WAV: {out_path_actual}")
-        return
-    os.remove(wav_path)
+    model, default_speaker = _load_xtts()
+    pause = np.zeros(int(XTTS_RATE * 0.12), dtype=np.float32)
+    audio = []
+    with on_device(model, pick_device("TTS_DEVICE")), torch.inference_mode():
+        latent, embedding = model.get_conditioning_latents(audio_path=[speaker_wav or default_speaker])
+        for piece, lang in split_text(text):
+            out = model.inference(piece, lang, latent, embedding, temperature=0.65)
+            audio += [np.asarray(out["wav"], dtype=np.float32), pause]
+    if not audio:
+        raise RuntimeError("There was nothing to say in the reply.")
+    _write_wav(out_path, np.concatenate(audio), XTTS_RATE)
 
 
-# ── Edge-TTS (FR + EN primary) ───────────────────────────────────────────────
+# ── French and English ───────────────────────────────────────────────────────
 
-async def _synthesise_edge(text: str, voice: str, out_path: str) -> None:
-    import edge_tts
-    communicate = edge_tts.Communicate(text, voice)
-    await communicate.save(out_path)
+def _tts_piper(text: str, language: str, out_path: str) -> None:
+    from huggingface_hub import hf_hub_download
+    from piper import PiperVoice
+
+    if language not in _piper:
+        name = PIPER_VOICES[language]
+        config = hf_hub_download(PIPER_REPO, name + ".json")
+        _piper[language] = PiperVoice.load(hf_hub_download(PIPER_REPO, name), config_path=config)
+    with wave.open(out_path, "wb") as f:
+        _piper[language].synthesize_wav(text, f)
 
 
 def _tts_edge(text: str, language: str, out_path: str) -> None:
-    voice = EDGE_VOICE_MAP[language]
-    print(f"[TTS] Edge-TTS: language='{language}' → voice='{voice}'")
-    asyncio.run(_synthesise_edge(text, voice, out_path))
+    import edge_tts
+    asyncio.run(edge_tts.Communicate(text, EDGE_VOICES[language]).save(out_path))
 
-
-# ── gTTS (FR + EN fallback) ──────────────────────────────────────────────────
 
 def _tts_gtts(text: str, language: str, out_path: str) -> None:
     from gtts import gTTS
-    lang = GTTS_LANG_MAP[language]
-    print(f"[TTS] gTTS fallback: language='{language}' → lang='{lang}'")
-    gTTS(text=text, lang=lang, slow=False).save(out_path)
-
-
-# ── Helpers ──────────────────────────────────────────────────────────────────
-
-def _verify(path: str, engine: str) -> str:
-    """Accept .wav too if ffmpeg wasn't available."""
-    wav_alt = path.replace(".mp3", ".wav")
-    actual  = path if os.path.exists(path) else wav_alt
-    if not os.path.exists(actual) or os.path.getsize(actual) == 0:
-        raise RuntimeError(f"{engine} produced an empty / missing file: {path}")
-    print(f"[TTS] ✓ {engine} done — {os.path.getsize(actual):,} bytes → {actual}")
-    return actual
+    gTTS(text=text, lang=language).save(out_path)
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
 
-def tts(text: str, language: str, speaker_wav: str = None) -> str:
+def tts(text: str, language: str, speaker_wav: str | None = None) -> str:
     """
-    Convert *text* to speech and return the path to a generated audio file.
+    Turn text into speech and return the path of the audio file.
 
-    Routing:
-      ar / ar-darija / mixed  →  XTTS Darija (local, free, GPU)
-      fr / en                 →  Edge-TTS neural, falls back to gTTS
-
-    Parameters
-    ----------
-    text        : Reply text to synthesise.
-    language    : Language code from stt() — "fr", "en", "ar-darija", "mixed"
-    speaker_wav : Optional path to a .wav file to clone the voice (Darija only).
-                  If None, uses the default speaker_ref.wav from the model repo.
-
-    Returns
-    -------
-    str : Path to the generated audio file (MP3 or WAV) inside temp_audio/.
+    language is a code from stt(). Darija and mixed text use XTTS, and speaker_wav
+    can point to a recording whose voice it should copy. French and English use
+    Piper, with cloud voices as a fallback only if TTS_ALLOW_CLOUD is on.
     """
-    if not text or not text.strip():
-        raise ValueError("tts() received empty text — nothing to synthesise.")
+    text = clean_text(text or "")
+    if not text:
+        raise ValueError("tts() received empty text.")
 
     os.makedirs(TEMP_DIR, exist_ok=True)
-    out_path = os.path.join(TEMP_DIR, f"{uuid.uuid4()}.mp3")
-    print(f"[TTS] {len(text)} chars | language='{language}' → {out_path}")
+    base = os.path.join(TEMP_DIR, str(uuid.uuid4()))
 
-    # ── Darija / Arabic → XTTS local ─────────────────────────────────────────
-    if language in DARIJA_LANGS:
-        _tts_darija(text, out_path, speaker_wav)
-        return _verify(out_path, "XTTS-Darija")
+    # Darija voices are also used if the reply came back in Arabic script anyway.
+    if language in DARIJA_LANGS or re.search(r"[\u0600-\u06FF]", text):
+        attempts = [("XTTS", ".wav", lambda p: _tts_darija(text, p, speaker_wav))]
+    else:
+        lang = language if language in PIPER_VOICES else "fr"
+        attempts = [("Piper", ".wav", lambda p: _tts_piper(text, lang, p))]
+        if ALLOW_CLOUD:
+            attempts += [("Edge-TTS", ".mp3", lambda p: _tts_edge(text, lang, p)),
+                         ("gTTS", ".mp3", lambda p: _tts_gtts(text, lang, p))]
 
-    # ── FR / EN → Edge-TTS with gTTS fallback ────────────────────────────────
-    try:
-        _tts_edge(text, language, out_path)
-        return _verify(out_path, "Edge-TTS")
-    except Exception as edge_err:
-        print(f"[TTS] Edge-TTS failed ({type(edge_err).__name__}: {edge_err})")
-        print("[TTS] Falling back to gTTS...")
-        if os.path.exists(out_path):
-            os.remove(out_path)
+    error = None
+    for engine, suffix, speak in attempts:
+        path = base + suffix
+        try:
+            speak(path)
+            if os.path.getsize(path) == 0:
+                raise RuntimeError("empty audio file")
+            print(f"[TTS] {engine}: {path}")
+            return path
+        except Exception as exc:
+            print(f"[TTS] {engine} failed: {type(exc).__name__}: {exc}")
+            Path(path).unlink(missing_ok=True)
+            error = exc
+    raise RuntimeError(f"Speech synthesis failed: {error}") from error
 
-    _tts_gtts(text, language, out_path)
-    return _verify(out_path, "gTTS")
 
-
-# ── Smoke test: python services/tts.py ───────────────────────────────────────
-
-if __name__ == "__main__":
-    samples = [
+if __name__ == "__main__":  # python -m services.tts
+    for sample, code in [
         ("Bonjour, comment puis-je vous aider aujourd'hui ?", "fr"),
         ("Hello! How can I assist you today?", "en"),
-        ("فاش ممكن نعاونك في حاجة؟", "ar-darija"),
-    ]
-    for sample_text, sample_lang in samples:
-        path = tts(sample_text, sample_lang)
-        print(f"  → [{sample_lang}] saved to {path}\n")
+        ("عسلامة، كيفاش نجم نعاونك؟", "ar-darija"),
+    ]:
+        print(code, tts(sample, code))

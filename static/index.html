@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kallamni</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b6b4f'/%3E%3Cpath d='M9 13v6M14 9v14M19 12v8M24 14v4' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root{--bg:#f4f7f5;--ink:#16201c;--soft:#5a6b63;--line:#d3ddd8;--card:#fff;--accent:#0b6b4f;--on:#fff;--rec:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#111815;--ink:#e8f0ec;--soft:#9db0a7;--line:#2b3833;--card:#1a2420;--accent:#7fd6b4;--on:#0d1512;--rec:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,"Noto Sans Arabic",sans-serif}
+header,main,footer{width:100%;max-width:720px;margin:0 auto;padding:16px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line)}
+h1{font-size:20px;margin:0}
+main{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:12px}
+#empty{margin:auto;text-align:center;color:var(--soft);max-width:34ch}
+#empty p:first-child{font-size:28px;color:var(--ink);margin:0 0 8px}
+.msg{max-width:85%;padding:10px 14px;border-radius:14px;overflow-wrap:anywhere}
+.msg p{margin:0}
+.you{align-self:flex-end;background:var(--accent);color:var(--on)}
+.bot{align-self:flex-start;background:var(--card);border:1px solid var(--line)}
+.meta{font-size:13px;color:var(--soft);margin-top:6px}
+.bot audio{display:block;width:260px;max-width:100%;height:36px;margin-top:8px}
+#status{min-height:24px;font-size:14px;color:var(--soft);margin:0 0 10px}
+#status.error{color:var(--rec)}
+form{display:flex;gap:8px}
+input{flex:1;min-width:0;font:inherit;padding:11px 14px;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink)}
+button{font:inherit;padding:11px 16px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+#mic{background:var(--accent);border-color:var(--accent);color:var(--on);min-width:92px}
+#mic.on{background:var(--rec);border-color:var(--rec)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+</style>
+</head>
+<body>
+<header><h1>Kallamni</h1><button id="reset" type="button">New conversation</button></header>
+<main id="log" aria-live="polite">
+  <div id="empty"><p lang="ar" dir="rtl">كلّمني</p><p>Press Speak and talk in Darija, French or English. You can also type.</p></div>
+</main>
+<footer>
+  <p id="status" role="status"></p>
+  <form id="form">
+    <button id="mic" type="button" aria-pressed="false">Speak</button>
+    <input id="text" dir="auto" maxlength="2000" autocomplete="off" aria-label="Message" placeholder="Type a message">
+    <button id="send">Send</button>
+  </form>
+</footer>
+<script>
+const $ = id => document.getElementById(id);
+const LANGS = {fr: "French", en: "English", "ar-darija": "Darija", mixed: "Darija and French"};
+let session = null, recorder = null, busy = false, limit = null;
+
+function status(text, error = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", error);
+}
+function setBusy(on) {
+  busy = on;
+  for (const id of ["mic", "send", "text", "reset"]) $(id).disabled = on;
+}
+function bubble(who, text) {
+  $("empty")?.remove();
+  const box = document.createElement("div"), p = document.createElement("p");
+  box.className = "msg " + who;
+  p.dir = "auto";
+  p.textContent = text;
+  box.append(p);
+  $("log").append(box);
+  return box;
+}
+function pauseAll() {
+  document.querySelectorAll("audio").forEach(a => a.pause());
+}
+function showReply(data) {
+  session = data.session_id;
+  bubble("you", data.transcript);
+  const box = bubble("bot", data.reply);
+  if (data.audio_url) {
+    pauseAll();
+    const audio = new Audio(data.audio_url);
+    audio.controls = true;
+    box.append(audio);
+    audio.play().catch(() => {});  // the browser may block autoplay
+  }
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  const total = Object.values(data.timings).reduce((a, b) => a + b, 0);
+  meta.textContent = `${LANGS[data.language] ?? data.language}, ${total.toFixed(1)} s`;
+  box.append(meta);
+  $("log").scrollTop = $("log").scrollHeight;
+  status(data.warning ?? "", Boolean(data.warning));
+}
+async function request(url, options) {
+  setBusy(true);
+  status("Thinking. The first request takes longer while the models load.");
+  try {
+    const response = await fetch(url, options);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `The server returned error ${response.status}.`);
+    showReply(data);
+    return true;
+  } catch (error) {
+    status(error instanceof TypeError ? "The server could not be reached." : error.message, true);
+    return false;
+  } finally {
+    setBusy(false);
+  }
+}
+async function startRecording() {
+  if (!navigator.mediaDevices?.getUserMedia) return status("The microphone needs localhost or HTTPS.", true);
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({audio: true});
+  } catch {
+    return status("Microphone access was refused. Allow it in the browser and try again.", true);
+  }
+  pauseAll();
+  const chunks = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = () => {
+    clearTimeout(limit);
+    stream.getTracks().forEach(t => t.stop());
+    const form = new FormData();
+    form.append("audio", new Blob(chunks, {type: recorder.mimeType}), "recording");
+    if (session) form.append("session_id", session);
+    recorder = null;
+    micState(false);
+    request("/api/voice", {method: "POST", body: form});
+  };
+  recorder.start();
+  limit = setTimeout(() => recorder?.stop(), 120000);
+  micState(true);
+  status("Listening. Press Stop when you have finished.");
+}
+function micState(on) {
+  $("mic").textContent = on ? "Stop" : "Speak";
+  $("mic").classList.toggle("on", on);
+  $("mic").setAttribute("aria-pressed", on);
+  $("send").disabled = $("reset").disabled = on;
+}
+$("mic").onclick = () => recorder ? recorder.stop() : startRecording();
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  const text = $("text").value.trim();
+  if (!text || busy || recorder) return;
+  const sent = await request("/api/chat", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({text, session_id: session}),
+  });
+  if (sent) $("text").value = "";
+  $("text").focus();
+};
+$("reset").onclick = () => {
+  if (session) fetch("/api/sessions/" + session, {method: "DELETE"}).catch(() => {});
+  location.reload();
+};
+</script>
+</body>
+</html>

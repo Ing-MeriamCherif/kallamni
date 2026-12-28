@@ -11,4 +11,5 @@ temp_audio/
 models/
 *.pth
 *.safetensors
-requirements-before-downgrade.txt
+requirements-before-downgrade.txt.venv/
+.pytest_cache/
