@@ -1,4 +1,4 @@
-"""Speech to text: Whisper base for French/English, a Darija LoRA for the rest."""
+"""Speech to text: Whisper medium for French/English, a Darija LoRA for the rest."""
 import os
 
 import av
@@ -13,7 +13,7 @@ load_dotenv()
 
 DEVICE                    = pick_device("WHISPER_DEVICE")
 COMPUTE_TYPE              = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
-FAST_MODEL                = os.getenv("WHISPER_FAST_MODEL", "base")
+FAST_MODEL                = os.getenv("WHISPER_FAST_MODEL", "medium")
 DARIJA_BASE               = "openai/whisper-large-v3-turbo"
 DARIJA_ADAPTER            = "anaszil/whisper-large-v3-turbo-darija"
 LANG_CONFIDENCE_THRESHOLD = float(os.getenv("LANG_CONFIDENCE_THRESHOLD", "0.85"))

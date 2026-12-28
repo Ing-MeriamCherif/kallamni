@@ -9,7 +9,7 @@ recording → Whisper → Ollama → XTTS or Piper → spoken reply
 
 | Step | Darija and mixed speech | French and English |
 |---|---|---|
-| Speech to text | Whisper large-v3-turbo with a [Darija LoRA](https://huggingface.co/anaszil/whisper-large-v3-turbo-darija) | Whisper base |
+| Speech to text | Whisper large-v3-turbo with a [Darija LoRA](https://huggingface.co/anaszil/whisper-large-v3-turbo-darija) | Whisper medium |
 | Reply | Gemma 3 4B through Ollama | Gemma 3 4B through Ollama |
 | Text to speech | [XTTS Darija](https://huggingface.co/medmac01/darija_xtt_2.0) | [Piper](https://huggingface.co/rhasspy/piper-voices) |
 
@@ -28,7 +28,7 @@ ollama pull gemma3:4b
 uvicorn main:app
 ```
 
-Open http://localhost:8000 and press **Speak**. The speech models (about 7.5 GB) download
+Open http://localhost:8000 and press **Speak**. The speech models (about 9 GB) download
 the first time each language is used. After that, no internet connection is needed.
 
 ### Docker
@@ -63,6 +63,8 @@ Send the returned `session_id` again to continue a conversation. Full reference:
 Copy `.env.example` to `.env`. The most useful settings:
 
 - `OLLAMA_MODEL`: any chat model you have in Ollama.
+- `WHISPER_FAST_MODEL`: `medium` by default. `base` is faster but misheard common French words
+  in testing.
 - `LOW_VRAM`: moves models off the GPU between steps, so all three fit in 6 GB. It is
   automatic below 10 GB.
 - `TTS_ALLOW_CLOUD`: off by default. If on, French and English replies are sent to Microsoft
