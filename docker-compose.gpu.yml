@@ -1,0 +1,8 @@
+# docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
+services:
+  app:
+    build:
+      args: {TORCH_VARIANT: cu128}
+    gpus: all
+  ollama:
+    gpus: all

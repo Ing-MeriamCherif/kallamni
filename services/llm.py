@@ -6,8 +6,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 OLLAMA_HOST  = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3")
-LLM_TIMEOUT  = int(os.getenv("LLM_TIMEOUT", "60"))
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma3:4b")
+LLM_TIMEOUT  = int(os.getenv("LLM_TIMEOUT", "120"))
+# How long Ollama keeps the model in GPU memory. "auto" frees it at once on small GPUs.
+KEEP_ALIVE   = os.getenv("OLLAMA_KEEP_ALIVE", "auto")
 
 BASE_SYSTEM_PROMPT = """You are Kallamni, a friendly and professional customer support agent for a Tunisian company.
 
@@ -17,6 +19,7 @@ Rules:
 - Keep replies short and conversational (2-4 sentences), like a real support agent texting back, not an email.
 - Be warm but efficient. Don't over-apologize, don't repeat the customer's question back to them.
 - If you don't have enough information to resolve the issue, ask ONE clear follow-up question.
+- Your reply is read aloud: plain sentences only, no emojis, lists, markdown or links.
 - Never invent company policies, prices, or order details you don't have. If unsure, say you'll check and get back to them.
 """
 
@@ -34,6 +37,13 @@ def _build_system_prompt(language: str) -> str:
     return f"{BASE_SYSTEM_PROMPT}\n{instruction}"
 
 
+def _keep_alive():
+    if KEEP_ALIVE != "auto":
+        return KEEP_ALIVE
+    from services.device import low_vram
+    return 0 if low_vram() else "5m"
+
+
 # ── Public API ───────────────────────────────────────────────────────────────
 
 def llm(text: str, language: str, history: list[dict] | None = None) -> str:
@@ -46,7 +56,7 @@ def llm(text: str, language: str, history: list[dict] | None = None) -> str:
     language : Language code from stt() — "fr", "en", "ar-darija", "mixed".
     history  : Optional prior conversation turns as a list of
                {"role": "user"|"assistant", "content": "..."} dicts,
-               for multi-turn context (e.g. pulled from Redis session).
+               for multi-turn context.
 
     Returns
     -------
@@ -74,6 +84,7 @@ def llm(text: str, language: str, history: list[dict] | None = None) -> str:
                 "model": OLLAMA_MODEL,
                 "messages": messages,
                 "stream": False,
+                "keep_alive": _keep_alive(),
                 "options": {
                     "temperature": 0.7,
                 },
@@ -91,6 +102,10 @@ def llm(text: str, language: str, history: list[dict] | None = None) -> str:
             f"Model '{OLLAMA_MODEL}' may be loading for the first time — try again."
         ) from exc
 
+    if response.status_code == 404:
+        raise RuntimeError(
+            f"Ollama does not have the model '{OLLAMA_MODEL}'. Try: ollama pull {OLLAMA_MODEL}"
+        )
     if response.status_code != 200:
         raise RuntimeError(
             f"Ollama returned {response.status_code}: {response.text}"

@@ -1,230 +1,129 @@
+"""Speech to text: Whisper base for French/English, a Darija LoRA for the rest."""
 import os
+
 import torch
 from dotenv import load_dotenv
-from faster_whisper import WhisperModel
-import re
+from faster_whisper import WhisperModel, decode_audio
+
+from services.device import on_device, pick_device
+from services.lang_detect import pick_spoken_language, refine_language
+
 load_dotenv()
 
-DEVICE                    = os.getenv("WHISPER_DEVICE", "cuda")
+DEVICE                    = pick_device("WHISPER_DEVICE")
 COMPUTE_TYPE              = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
-EXPECTED_LANGS            = {"ar", "fr"}
-LANG_CONFIDENCE_THRESHOLD = 0.85
-
-# ── Tunisian Darija Bilingual Lexicon ──────────────────────────────────────
-TUNISIAN_PROMPT_ARABIC = {
-    "greetings": {
-        "aslema": "عسلامة",
-        "ahla": "أهْلا",
-        "sabah_el_khir": "صباح الخير",
-        "msa_el_khir": "مساء الخير"
-    },
-    "verbs": {
-        "nheb": "نحبّ",
-        "nrajew": "نرجاو",
-        "nrou7": "نروّح",
-        "njib": "نجيب",
-        "nchouf": "نشوف",
-        "naamel": "نعمل",
-        "nkallm": "نكلّم"
-    },
-    "common_words": {
-        "tawa": "توّا",
-        "bch": "باش",
-        "mrigel": "مريڤل",
-        "yezzi": "يزّي",
-        "barcha": "برشة",
-        "mazel": "مازال",
-        "belhak": "بالحقّ"
-    },
-    "questions": {
-        "chnowa": "شنوّة",
-        "chnia": "شنيّة",
-        "3lech": "علاش",
-        "kifech": "كيفاش",
-        "winou": "وينو",
-        "emnin": "منين",
-        "wa9tech": "وقتّاش"
-    },
-    "pronouns_connectors": {
-        "ena": "أنا",
-        "enti": "أنتِ",
-        "huwa": "هوّا",
-        "hia": "هيّا",
-        "a7na": "أحنا",
-        "3aandi": "عندي",
-        "3andek": "عندك",
-        "mte3i": "متاعي",
-        "mte3ek": "متاعك"
-    },
-    "numbers": {
-        "wa7ed": "واحد",
-        "zouz": "زوز",
-        "tletha": "تلاثة",
-        "arb3a": "أربعة",
-        "5amsa": "خمسة"
-    },
-    "french_mixing": {
-        "service": "سيرفيس",
-        "dossier": "دوسي",
-        "demande": "دومند",
-        "problème": "بروبلام",
-        "besoin": "بوزوان"
-    }
-}
+FAST_MODEL                = os.getenv("WHISPER_FAST_MODEL", "base")
+DARIJA_BASE               = "openai/whisper-large-v3-turbo"
+DARIJA_ADAPTER            = "anaszil/whisper-large-v3-turbo-darija"
+LANG_CONFIDENCE_THRESHOLD = float(os.getenv("LANG_CONFIDENCE_THRESHOLD", "0.85"))
+SAMPLE_RATE               = 16_000
 
 # Tunisian hint for transformers prompt_ids (short, high-frequency tokens)
 TUNISIAN_WHISPER_HINT = (
     "عسلامة توّا باش مازال برشة علاش كيفاش "
     "وينو شنوّة متاعي متاعك عندي عندك أحنا"
 )
-def _refine_language(lang: str, confidence: float, text: str) -> str:
-    """
-    Catches the one case Whisper gets wrong:
-    mixed Darija+French being labelled as pure French.
-    """
-    if lang == "en" and confidence >= 0.90:
-        return "en"
 
-    arabic_chars = len(re.findall(r'[\u0600-\u06FF]', text))
-    latin_chars  = len(re.findall(r'[a-zA-Z]', text))
-    words        = text.lower().split()
-    french_hits  = sum(1 for w in words if w in {"je","tu","il","pas","avec","pour","dans","que","qui"})
-    french_ratio = french_hits / max(len(words), 1)
+_fast_model = None    # both models load on first use
+_darija = None
 
-    if arabic_chars > latin_chars:
-        return "ar-darija"
 
-    if lang == "fr" and french_ratio < 0.15:
-        return "mixed"   # French label but not enough French words → mixed
+class NoSpeechError(ValueError):
+    """The recording is unreadable or contains no speech."""
 
-    return lang
 
-def _build_whisper_prompt(lexicon: dict) -> str:
-    """Flatten bilingual lexicon to Arabic script string."""
-    arabic_tokens = []
-    for category, entries in lexicon.items():
-        for arabizi, arabic in entries.items():
-            arabic_tokens.append(arabic)
-    return "، ".join(arabic_tokens)
-
-TUNISIAN_PROMPT = _build_whisper_prompt(TUNISIAN_PROMPT_ARABIC)
-
-# ── Fast model (language detection + EN/FR transcription) ──────────────────
-print("Loading Whisper base for language detection...")
-fast_model = WhisperModel("base", device=DEVICE, compute_type=COMPUTE_TYPE)
-print("Fast model ready.")
-
-darija_pipeline = None  # lazy loaded on first Arabic request
+def _load_fast():
+    global _fast_model
+    if _fast_model is None:
+        print(f"[STT] Loading Whisper {FAST_MODEL} on {DEVICE}...")
+        _fast_model = WhisperModel(FAST_MODEL, device=DEVICE, compute_type=COMPUTE_TYPE)
+    return _fast_model
 
 
 def _load_darija():
-    global darija_pipeline
-    if darija_pipeline is not None:
-        return
+    global _darija
+    if _darija is None:
+        from peft import PeftModel
+        from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
-    from peft import PeftModel
-    from transformers import (
-        WhisperForConditionalGeneration,
-        WhisperProcessor,
-        pipeline,
-    )
-
-    print("Loading Darija LoRA model (first Arabic request)...")
-    dtype = torch.float16 if torch.cuda.is_available() else torch.float32
-
-    base = WhisperForConditionalGeneration.from_pretrained(
-        "openai/whisper-large-v3-turbo",
-        torch_dtype=dtype,
-        device_map="cuda"
-    )
-    model = PeftModel.from_pretrained(base, "anaszil/whisper-large-v3-turbo-darija")
-    model = model.to("cuda")
-    model = model.half()
-
-    processor = WhisperProcessor.from_pretrained(
-        "openai/whisper-large-v3-turbo", language="Arabic", task="transcribe"
-    )
-
-    # Tokenize Tunisian hint for decoder priming
-    prompt_ids = processor.get_prompt_ids(
-        TUNISIAN_WHISPER_HINT,
-        return_tensors="pt"
-    ).to("cuda")
-
-    darija_pipeline = pipeline(
-        task="automatic-speech-recognition",
-        model=model,
-        tokenizer=processor.tokenizer,
-        feature_extractor=processor.feature_extractor,
-        chunk_length_s=15,
-        batch_size=8,
-        device=0,
-        return_timestamps=True,
-        generate_kwargs={
-            "language": "arabic",
-            "task": "transcribe",
-            "prompt_ids": prompt_ids,
-        }
-    )
-
-    print(f"Darija model device: {next(model.parameters()).device}")
-    print(f"Darija model dtype:  {next(model.parameters()).dtype}")
-    print("Darija model ready.")
+        print("[STT] Loading the Darija model (first Arabic request)...")
+        dtype = torch.float16 if DEVICE.startswith("cuda") else torch.float32
+        base = WhisperForConditionalGeneration.from_pretrained(DARIJA_BASE, dtype=dtype)
+        model = PeftModel.from_pretrained(base, DARIJA_ADAPTER).merge_and_unload()
+        model = model.to(dtype).eval()
+        processor = WhisperProcessor.from_pretrained(DARIJA_BASE)
+        _darija = (model, processor)
+    return _darija
 
 
-def _detect_language(file_path: str) -> tuple[str, float]:
-    """Run only language detection — no full transcription."""
-    _, info = fast_model.transcribe(file_path, beam_size=1, language=None)
-    return info.language, info.language_probability
+def _transcribe_darija(audio) -> str:
+    model, processor = _load_darija()
+    # Whisper reads 30-second windows; 28 leaves a margin.
+    window = 28 * SAMPLE_RATE
+    parts = []
+    with on_device(model, DEVICE), torch.inference_mode():
+        prompt_ids = processor.get_prompt_ids(TUNISIAN_WHISPER_HINT, return_tensors="pt").to(DEVICE)
+        for start in range(0, len(audio), window):
+            piece = audio[start:start + window]
+            if len(piece) < SAMPLE_RATE // 5:
+                continue
+            features = processor(
+                piece, sampling_rate=SAMPLE_RATE, return_tensors="pt"
+            ).input_features.to(DEVICE, model.dtype)
+            ids = model.generate(
+                features, language="arabic", task="transcribe",
+                prompt_ids=prompt_ids, max_new_tokens=200,
+            )
+            text = processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
+            # Some transformers versions return the hint in front of the text.
+            parts.append(text.removeprefix(TUNISIAN_WHISPER_HINT).strip())
+    return " ".join(p for p in parts if p)
 
 
 def stt(file_path: str) -> dict:
+    """
+    Transcribe an audio file in any format FFmpeg can read.
+
+    Returns {"text", "language", "confidence", "model_used"}, where language is
+    one of "fr", "en", "ar-darija" or "mixed".
+    """
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"Audio file not found: {file_path}")
+    try:
+        audio = decode_audio(file_path, sampling_rate=SAMPLE_RATE)
+    except Exception as exc:
+        raise NoSpeechError("This file could not be read as audio.") from exc
 
-    # Step 1 — fast language detection
-    lang, confidence = _detect_language(file_path)
+    fast = _load_fast()
+    # Drop silence first: Whisper invents sentences when there is no speech.
+    from faster_whisper.vad import get_speech_timestamps
+    speech = get_speech_timestamps(audio)
+    if not speech:
+        raise NoSpeechError("No speech was found in the recording.")
+    audio = audio[speech[0]["start"]:speech[-1]["end"]]
 
-    print(f"[STT] Detected language: '{lang}' (confidence: {confidence:.0%})")
+    _, _, all_probs = fast.detect_language(audio)
+    lang, confidence = pick_spoken_language(dict(all_probs), LANG_CONFIDENCE_THRESHOLD)
+    print(f"[STT] Detected '{lang}' ({confidence:.0%})")
 
-    # Step 2 — route to the right model
-    use_fast = lang in {"en", "fr"} and confidence >= LANG_CONFIDENCE_THRESHOLD
-
-    if use_fast:
-        print("[STT] Routing to fast Whisper base...")
-        segments, info  = fast_model.transcribe(file_path, beam_size=5)
-        segments_list   = list(segments)
-        text            = " ".join([s.text for s in segments_list]).strip()
-        refined_lang = _refine_language(lang, confidence, text)
-
-        return {
-            "text": text,
-            "language": refined_lang,
-            "confidence": round(info.language_probability, 3),
-            "segments": [
-                {"start": s.start, "end": s.end, "text": s.text.strip()}
-                for s in segments_list
-            ],
-            "model_used": "whisper-base"
-        }
-
+    if lang in ("fr", "en"):
+        segments, _ = fast.transcribe(audio, beam_size=5, language=lang)
+        text = " ".join(s.text.strip() for s in segments).strip()
+        model_used = f"whisper-{FAST_MODEL}"
     else:
-        print("[STT] Routing to Darija LoRA model...")
-        _load_darija()
-        output = darija_pipeline(file_path)
-        chunks = output.get("chunks", [])
-    
-        return {
-            "text": output["text"].strip(),
-            "language": lang,
-            "confidence": round(confidence, 3),
-            "segments": [
-                {
-                    "start": c["timestamp"][0],
-                    "end":   c["timestamp"][1],
-                    "text":  c["text"].strip()
-                }
-                for c in chunks
-            ],
-            "model_used": "whisper-darija-lora"
-        }
+        text = _transcribe_darija(audio)
+        model_used = "whisper-darija-lora"
+
+    if not text:
+        raise NoSpeechError("No speech was found in the recording.")
+    return {
+        "text": text,
+        "language": refine_language(lang, text),
+        "confidence": round(confidence, 3),
+        "model_used": model_used,
+    }
+
+
+if __name__ == "__main__":  # python -m services.stt clip.wav
+    import sys
+    print(stt(sys.argv[1]))

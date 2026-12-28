@@ -1,10 +1,25 @@
-fastapi==0.111.0
-uvicorn==0.30.1
-python-multipart==0.0.9
-faster-whisper==1.0.3
-edge-tts==6.1.12
-requests==2.32.3
-python-dotenv==1.0.1
+# Python 3.11 or 3.12. Torch wheels from PyPI include CUDA support on Linux.
+torch==2.8.0
+torchaudio==2.8.0
+
+# API
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+python-multipart>=0.0.18
+python-dotenv>=1.0.1
+requests>=2.32.3
+
+# Speech to text
+faster-whisper>=1.1,<2
+transformers>=4.57,<5
+peft>=0.17,<1
+accelerate>=1.0,<2
 langdetect==1.0.9
-torch==2.7.1
-gtts==2.5.1
+
+# Text to speech
+coqui-tts==0.29.0
+piper-tts>=1.3,<2
+huggingface-hub>=0.36,<1
+numpy
+edge-tts>=7,<8
+gtts>=2.5.1,<3
